@@ -238,6 +238,15 @@ GET /posts?_where={"or":[{"views":{"gt":100}},{"author":{"name":{"lt":"m"}}}]}
 DELETE /posts/1?_dependent=comments
 ```
 
+References are resolved through a reverse reference index built from the
+`<singular>Id` convention (for example `postId` → `posts`, `commentId` →
+`comments`). Rows in a declared dependent collection that point at the deleted
+resource are removed, and the whole dependency chain is then walked
+recursively in a single pass (for example `posts` → `comments` → `replies`).
+Every other reference to the deleted resource is only set to `null`. Rows
+that already have a `null` or missing foreign key (such as unattached drafts)
+are never indexed and therefore never deleted.
+
 ## Static Files
 
 JSON Server automatically serves files from the `./public` directory.

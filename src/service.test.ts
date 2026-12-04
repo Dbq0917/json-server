@@ -15,6 +15,8 @@ const service = new Service(db)
 const POSTS = 'posts'
 const COMMENTS = 'comments'
 const OBJECT = 'object'
+const REPLIES = 'replies'
+const REVIEWS = 'reviews'
 
 const UNKNOWN_RESOURCE = 'xxx'
 const UNKNOWN_ID = 'xxx'
@@ -177,4 +179,98 @@ await test('destroy', async (t) => {
     assert.equal(await service.destroyById(UNKNOWN_RESOURCE, post1.id), undefined)
     assert.equal(await service.destroyById(POSTS, UNKNOWN_ID), undefined)
   })
+
+  await t.test(
+    'removes the declared dependency chain but keeps historical null references',
+    async () => {
+      db.data = structuredClone({
+        posts: [
+          { id: 'p1', title: 'post one' },
+          { id: 'p2', title: 'post two' },
+        ],
+        comments: [
+          { id: 'c1', postId: 'p1', text: 'attached comment' },
+          { id: 'draft-null', postId: null, text: 'draft with explicit null' },
+          { id: 'draft-missing', text: 'draft without postId' },
+          { id: 'c2', postId: 'p2', text: 'comment on post two' },
+        ],
+        replies: [
+          { id: 'r1', commentId: 'c1', text: 'reply to the attached comment' },
+          { id: 'r2', commentId: 'draft-null', text: 'reply to a surviving draft' },
+        ],
+        reviews: [{ id: 'rv1', postId: 'p1', body: 'not declared dependent' }],
+      })
+
+      const deleted = await service.destroyById(POSTS, 'p1', [COMMENTS])
+      assert.equal(deleted?.['id'], 'p1')
+
+      assert.deepEqual(
+        db.data?.[POSTS]?.map((post) => post['id']),
+        ['p2'],
+        'only the deleted post is removed',
+      )
+
+      // The exact comment referencing p1 is cascade-deleted together with
+      // its reply (whole chain). Historical drafts with null/missing postId
+      // and the comment attached to p2 are preserved.
+      assert.deepEqual(
+        db.data?.[COMMENTS]?.map((comment) => comment['id']),
+        ['draft-null', 'draft-missing', 'c2'],
+      )
+      assert.equal(
+        db.data?.[COMMENTS]?.find((comment) => comment['id'] === 'draft-null')?.['postId'],
+        null,
+        'pre-existing null foreign keys stay null',
+      )
+      assert.equal(
+        db.data?.[COMMENTS]?.find((comment) => comment['id'] === 'draft-missing')?.['postId'],
+        undefined,
+        'missing foreign keys are untouched',
+      )
+      assert.equal(
+        db.data?.[COMMENTS]?.find((comment) => comment['id'] === 'c2')?.['postId'],
+        'p2',
+        'references to other rows are untouched',
+      )
+
+      assert.deepEqual(
+        db.data?.[REPLIES]?.map((reply) => reply['id']),
+        ['r2'],
+        'the reply pointing at the cascade-deleted comment is removed',
+      )
+
+      // Collections outside the declared dependency only get the exact
+      // references nullified, their rows are kept.
+      assert.deepEqual(db.data?.[REVIEWS], [
+        { id: 'rv1', postId: null, body: 'not declared dependent' },
+      ])
+
+      // A second deletion keeps list counts consistent and never sweeps the
+      // historical null drafts.
+      const secondDeleted = await service.destroyById(POSTS, 'p2', [COMMENTS])
+      assert.equal(secondDeleted?.['id'], 'p2')
+      assert.deepEqual(db.data?.[POSTS], [])
+      assert.deepEqual(
+        db.data?.[COMMENTS]?.map((comment) => comment['id']),
+        ['draft-null', 'draft-missing'],
+      )
+      assert.deepEqual(
+        db.data?.[REPLIES]?.map((reply) => reply['id']),
+        ['r2'],
+      )
+      assert.deepEqual(db.data?.[REVIEWS], [
+        { id: 'rv1', postId: null, body: 'not declared dependent' },
+      ])
+
+      for (const comment of db.data?.[COMMENTS] ?? []) {
+        const postId = comment['postId']
+        assert.ok(
+          postId === null ||
+            postId === undefined ||
+            db.data?.[POSTS]?.some((post) => post['id'] === postId),
+          'remaining comments never point at a missing post',
+        )
+      }
+    },
+  )
 })

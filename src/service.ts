@@ -6,6 +6,7 @@ import type { JsonObject } from 'type-fest'
 import { matchesWhere } from './matches-where.ts'
 import { paginate, type PaginationResult } from './paginate.ts'
 import { randomId } from './random-id.ts'
+import { ReferenceIndex } from './references.ts'
 export type Item = Record<string, unknown>
 
 export type Data = Record<string, Item[] | Item>
@@ -46,36 +47,24 @@ function embed(db: Low<Data>, name: string, item: Item, related: string): Item {
   return { ...item, [related]: relatedItems }
 }
 
-function nullifyForeignKey(db: Low<Data>, name: string, id: string) {
-  const foreignKey = `${inflection.singularize(name)}Id`
+function removeRow(data: Data, collection: string, item: Item): boolean {
+  const rows = data[collection]
+  if (!Array.isArray(rows)) {
+    return false
+  }
 
-  Object.entries(db.data).forEach(([key, items]) => {
-    // Skip
-    if (key === name) return
+  const index = rows.indexOf(item)
+  if (index === -1) {
+    return false
+  }
 
-    // Nullify
-    if (Array.isArray(items)) {
-      items.forEach((item) => {
-        if (item[foreignKey] === id) {
-          item[foreignKey] = null
-        }
-      })
-    }
-  })
+  rows.splice(index, 1)
+  return true
 }
 
-function deleteDependents(db: Low<Data>, name: string, dependents: string[]) {
-  const foreignKey = `${inflection.singularize(name)}Id`
-
-  Object.entries(db.data).forEach(([key, items]) => {
-    // Skip
-    if (key === name || !dependents.includes(key)) return
-
-    // Delete if foreign key is null
-    if (Array.isArray(items)) {
-      db.data[key] = items.filter((item) => item[foreignKey] !== null)
-    }
-  })
+function rowId(item: Item): string | undefined {
+  const id = item['id']
+  return typeof id === 'string' || typeof id === 'number' ? String(id) : undefined
 }
 
 export class Service {
@@ -209,12 +198,51 @@ export class Service {
 
     const item = items.find((item) => item['id'] === id)
     if (item === undefined) return
-    const index = items.indexOf(item)
-    items.splice(index, 1)
+    items.splice(items.indexOf(item), 1)
 
-    nullifyForeignKey(this.#db, name, id)
-    const dependents = ensureArray(dependent)
-    deleteDependents(this.#db, name, dependents)
+    const dependentCollections = new Set(ensureArray(dependent))
+    const index = new ReferenceIndex(this.#db.data)
+
+    // References to the deleted row are resolved precisely through the index.
+    // Rows in a declared dependent collection are removed and become roots of
+    // the dependency chain; every other reference is only nullified.
+    const cascadeQueue: Array<{ collection: string; id: string }> = []
+
+    for (const reference of index.referencesTo(name, id)) {
+      if (!dependentCollections.has(reference.collection)) {
+        reference.item[reference.foreignKey] = null
+        continue
+      }
+
+      removeRow(this.#db.data, reference.collection, reference.item)
+      const referenceId = rowId(reference.item)
+      if (referenceId !== undefined) {
+        cascadeQueue.push({ collection: reference.collection, id: referenceId })
+      }
+    }
+
+    // Recursively remove the whole dependency chain (e.g. post -> comments ->
+    // replies) in one pass. Historically null or missing foreign keys are
+    // absent from the index, so pre-existing drafts/old entries are never
+    // touched.
+    const processed = new Set<string>()
+
+    while (cascadeQueue.length > 0) {
+      const node = cascadeQueue.shift() as { collection: string; id: string }
+      const nodeKey = `${node.collection}\u0000${node.id}`
+      if (processed.has(nodeKey)) {
+        continue
+      }
+      processed.add(nodeKey)
+
+      for (const reference of index.referencesTo(node.collection, node.id)) {
+        removeRow(this.#db.data, reference.collection, reference.item)
+        const referenceId = rowId(reference.item)
+        if (referenceId !== undefined) {
+          cascadeQueue.push({ collection: reference.collection, id: referenceId })
+        }
+      }
+    }
 
     await this.#db.write()
     return item
